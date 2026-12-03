@@ -126,6 +126,7 @@ def _fake_transport():
     transport._closed = False
     transport._write_buffer = ctypes.create_string_buffer(CHANNEL_CHUNK_LENGTH)
     transport._io_lock = threading.Lock()
+    transport._last_traffic = float("-inf")
     writes = []
 
     class FakeWts:
@@ -188,3 +189,30 @@ def test_continuation_requires_first_and_consistent_length():
 def test_zero_length_message_is_rejected():
     with pytest.raises(WTSError, match="zero-length"):
         ChunkReassembler().feed(chunk(b"", 0, CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST))
+
+
+def test_poll_timeout_is_short_while_busy_and_long_when_idle():
+    """Writes wait for the read lock, so a busy channel polls with a short timeout."""
+    import time
+
+    from rdpflux import windows_wts as w
+
+    transport, writes = _fake_transport()
+    transport._read_buffer = ctypes.create_string_buffer(w.READ_BUFFER_SIZE)
+    transport._reassembler = ChunkReassembler()
+    timeouts = []
+
+    def read(_handle, timeout, _buffer, _size, received):
+        timeouts.append(timeout)
+        received._obj.value = 0
+        return 1
+
+    transport._wts.WTSVirtualChannelRead = read
+    transport._blocking_read_once()
+    assert timeouts[-1] == w.READ_TIMEOUT_MS, "an idle channel keeps the cheap long poll"
+    transport._blocking_write(b"reply")
+    transport._blocking_read_once()
+    assert timeouts[-1] == w.ACTIVE_READ_TIMEOUT_MS, "after traffic the poll must not hold writes back"
+    transport._last_traffic = time.monotonic() - w.ACTIVE_WINDOW - 0.1
+    transport._blocking_read_once()
+    assert timeouts[-1] == w.READ_TIMEOUT_MS, "quiet again: back to the long poll"
