@@ -154,7 +154,11 @@ class CallbackTransport(AsyncTransport):
 
     def __init__(self, write_callback: Callable[[bytes], None]) -> None:
         self._write_callback = write_callback
-        self._incoming: queue.Queue[bytes | None] = queue.Queue(maxsize=MAX_CALLBACK_MESSAGES)
+        # Unbounded queue; the limits are enforced in feed_from_thread so they can be
+        # raised once the mux knows how much the peer may have in flight.
+        self._incoming: queue.Queue[bytes | None] = queue.Queue()
+        self._max_bytes = MAX_CALLBACK_BUFFER
+        self._max_messages = MAX_CALLBACK_MESSAGES
         self._state_lock = threading.Lock()
         self._queued_bytes = 0
         self._closed = False
@@ -169,11 +173,22 @@ class CallbackTransport(AsyncTransport):
         with self._state_lock:
             if self._closed:
                 return False
-            if self._queued_bytes + len(value) > MAX_CALLBACK_BUFFER or self._incoming.full():
+            if (self._queued_bytes + len(value) > self._max_bytes
+                    or self._incoming.qsize() >= self._max_messages):
                 raise BufferError("DVC callback buffer limit exceeded")
             self._incoming.put_nowait(value)
             self._queued_bytes += len(value)
         return True
+
+    def set_receive_limit(self, max_bytes: int) -> None:
+        """Raise the queue limit to what the protocol allows the peer to have in flight.
+
+        The defaults stay as the floor. Messages are counted against the smallest
+        DVC payload the peer sends in bulk (about 1.5 KiB), plus the default count.
+        """
+        with self._state_lock:
+            self._max_bytes = max(MAX_CALLBACK_BUFFER, max_bytes)
+            self._max_messages = max(MAX_CALLBACK_MESSAGES, MAX_CALLBACK_MESSAGES + max_bytes // 1024)
 
     def eof_from_thread(self) -> None:
         self._close_from_thread()

@@ -198,3 +198,33 @@ def test_config_stream_window(tmp_path):
     client.write_text('{"limits": {"stream_window": 1024}}')
     with pytest.raises(ConfigError, match="stream_window"):
         load_client_config(client)
+
+
+def test_callback_queue_takes_whatever_the_windows_allow():
+    """The mstsc callback queue must not close the channel for data the peer may legally send."""
+    from rdpflux.mux import RECEIVE_QUEUE_SLACK
+    from rdpflux.transport import MAX_CALLBACK_BUFFER, CallbackTransport
+
+    transport = CallbackTransport(lambda data: None)
+    peer = MuxPeer(transport, role="client", max_streams=16, stream_window=4 << 20)
+    hello = {"role": "agent", "version": 1, "nonce": "n", "window": INITIAL_WINDOW, "recv_window": 1 << 20}
+    asyncio.run(peer._dispatch(Frame(MessageType.HELLO, payload=encode_control(hello))))
+    assert peer.receive_window == 4 << 20
+    allowed = peer.max_buffered_incoming + RECEIVE_QUEUE_SLACK
+    assert allowed > MAX_CALLBACK_BUFFER
+    chunk = b"d" * 1590  # a DVC message as the agent sends them
+    for _ in range(allowed // len(chunk)):  # every stream's full window, queued before the loop reads
+        assert transport.feed_from_thread(chunk)
+    with pytest.raises(BufferError):
+        transport.feed_from_thread(b"d" * (len(chunk) * 2))  # beyond what the protocol permits
+
+
+def test_callback_queue_keeps_its_floor_for_an_older_peer():
+    from rdpflux.transport import MAX_CALLBACK_BUFFER, CallbackTransport
+
+    transport = CallbackTransport(lambda data: None)
+    peer = MuxPeer(transport, role="client", max_streams=4)
+    hello = {"role": "agent", "version": 1, "nonce": "n", "window": INITIAL_WINDOW}
+    asyncio.run(peer._dispatch(Frame(MessageType.HELLO, payload=encode_control(hello))))
+    assert transport._max_bytes >= MAX_CALLBACK_BUFFER
+    assert transport._max_bytes >= peer.max_buffered_incoming

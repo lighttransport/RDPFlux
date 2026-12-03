@@ -24,6 +24,8 @@ MAX_STREAM_WINDOW = 16 * 1024 * 1024
 # Upper bound for what all streams together may buffer on receive. The advertised
 # per-stream window shrinks so that window * max_streams stays within it.
 MAX_AGGREGATE_WINDOW = 256 * 1024 * 1024
+# Raw-queue room beyond the stream windows, for control frames and frame headers.
+RECEIVE_QUEUE_SLACK = 4 * 1024 * 1024
 
 
 def effective_stream_window(stream_window: int, max_streams: int) -> int:
@@ -762,6 +764,13 @@ class MuxPeer:
         # peer acting within its credit would trip "aggregate receive buffer".
         self.receive_window = window
         self.max_buffered_incoming = max(MAX_BUFFERED_DATA, window * self.max_streams)
+        # A transport that queues raw channel data (the mstsc callback adapter) should
+        # hold what the stream windows allow plus frame headers and control frames.
+        # It is a safety net for a stalled loop, not a guarantee: a peer sending many
+        # tiny DATA frames (16-byte header each) can exceed it during a long stall.
+        set_limit = getattr(self.transport, "set_receive_limit", None)
+        if set_limit is not None:
+            set_limit(self.max_buffered_incoming + RECEIVE_QUEUE_SLACK)
 
     def _reserve_incoming(self, amount: int) -> None:
         if self._incoming_buffered + amount > self.max_buffered_incoming:
