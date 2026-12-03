@@ -191,10 +191,8 @@ def test_zero_length_message_is_rejected():
         ChunkReassembler().feed(chunk(b"", 0, CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST))
 
 
-def test_poll_timeout_is_short_while_busy_and_long_when_idle():
-    """Writes wait for the read lock, so a busy channel polls with a short timeout."""
-    import time
-
+def test_fallback_read_uses_the_long_timeout_even_while_busy():
+    """Without a file handle, every poll uses READ_TIMEOUT_MS: a timed-out read loses data."""
     from rdpflux import windows_wts as w
 
     transport, writes = _fake_transport()
@@ -209,13 +207,9 @@ def test_poll_timeout_is_short_while_busy_and_long_when_idle():
 
     transport._wts.WTSVirtualChannelRead = read
     transport._blocking_read_once()
-    assert timeouts[-1] == w.READ_TIMEOUT_MS, "an idle channel keeps the cheap long poll"
     transport._blocking_write(b"reply")
     transport._blocking_read_once()
-    assert timeouts[-1] == w.ACTIVE_READ_TIMEOUT_MS, "after traffic the poll must not hold writes back"
-    transport._last_traffic = time.monotonic() - w.ACTIVE_WINDOW - 0.1
-    transport._blocking_read_once()
-    assert timeouts[-1] == w.READ_TIMEOUT_MS, "quiet again: back to the long poll"
+    assert timeouts == [w.READ_TIMEOUT_MS, w.READ_TIMEOUT_MS]
 
 
 def test_a_frame_is_written_under_one_lock_acquisition():
