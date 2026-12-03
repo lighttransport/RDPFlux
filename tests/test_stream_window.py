@@ -228,3 +228,35 @@ def test_callback_queue_keeps_its_floor_for_an_older_peer():
     asyncio.run(peer._dispatch(Frame(MessageType.HELLO, payload=encode_control(hello))))
     assert transport._max_bytes >= MAX_CALLBACK_BUFFER
     assert transport._max_bytes >= peer.max_buffered_incoming
+
+
+async def test_retransmitted_hello_with_a_different_receive_window_is_rejected():
+    left, _right = MemoryTransport.pair()
+    peer = MuxPeer(left, role="agent", keepalive_interval=0, handshake_retransmit=0)
+    hello = {"role": "client", "version": 1, "nonce": "a", "window": INITIAL_WINDOW, "recv_window": 1 << 20}
+    await peer._dispatch(Frame(MessageType.HELLO, payload=encode_control(hello)))
+    hello["recv_window"] = 2 << 20
+    with pytest.raises(ProtocolError, match="changed"):
+        await peer._dispatch(Frame(MessageType.HELLO, payload=encode_control(hello)))
+    assert peer.send_window == 1 << 20, "windows do not change after the first HELLO"
+    await peer.close()
+
+
+async def test_different_max_streams_on_each_side():
+    left, right = MemoryTransport.pair()
+    client = MuxPeer(left, role="client", keepalive_interval=0, max_streams=4096, stream_window=MAX_STREAM_WINDOW)
+    agent = MuxPeer(right, role="agent", keepalive_interval=0, max_streams=4, stream_window=MAX_STREAM_WINDOW)
+    accepted: asyncio.Queue = asyncio.Queue()
+
+    async def on_open(stream, _metadata):
+        await accepted.put(stream)
+
+    agent.set_handlers(on_open=on_open)
+    client.set_handlers(on_open=on_open)
+    await asyncio.gather(client.start(), agent.start())
+    await asyncio.wait_for(asyncio.gather(client.wait_ready(), agent.wait_ready()), 5)
+    assert client.receive_window == MIN_STREAM_WINDOW  # 4096 streams: clamped to the floor
+    assert agent.receive_window == MAX_STREAM_WINDOW   # 4 streams x 16 MiB fits in 256 MiB
+    assert client.send_window == MAX_STREAM_WINDOW and agent.send_window == MIN_STREAM_WINDOW
+    await transfer(client, accepted, 3 << 20)
+    await asyncio.gather(client.close(), agent.close())
