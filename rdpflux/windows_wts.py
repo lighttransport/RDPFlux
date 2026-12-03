@@ -35,20 +35,172 @@ CHANNEL_FLAG_LAST = 0x00000002
 CHANNEL_PACKET_COMPRESSED = 0x00200000
 MAX_SVC_MESSAGE = 1024 * 1024
 READ_BUFFER_SIZE = 64 * 1024
-# Reads hold the channel lock for their whole timeout, and a write must wait for
-# it. While the channel is busy (traffic in the last ACTIVE_WINDOW seconds) poll
-# with a short timeout so replies are not held back: with only the idle timeout,
-# each write could wait up to 200 ms and a request/response over a fresh stream
-# (OPEN_RESULT, DATA, WINDOW_UPDATE, HALF_CLOSE, CLOSE) took about a second.
-# When idle, fall back to the long timeout to keep the poll loop cheap.
+# Poll timeout for one read. With overlapped I/O (the normal path) a read that
+# outlives it stays pending and the next poll picks up the same request, and writes
+# never wait for reads, so the value only bounds how quickly close() is noticed.
+#
+# The fallback path (WTSVirtualChannelRead/Write under one lock) must not use a
+# short timeout: a WTSVirtualChannelRead that times out can still complete inside
+# the RDP stack, and the message it received is then lost. With a 10 ms busy poll
+# that dropped channel messages under upload load (stream data where a frame
+# header belonged, "invalid frame magic"). There, writes wait up to one poll.
 READ_TIMEOUT_MS = 200
-ACTIVE_READ_TIMEOUT_MS = 10
 ACTIVE_WINDOW = 2.0
 
+WTS_VIRTUAL_FILE_HANDLE = 1  # WTS_VIRTUAL_CLASS WTSVirtualFileHandle
+ERROR_OPERATION_ABORTED = 995
+WAIT_OBJECT_0 = 0
+WAIT_TIMEOUT = 0x102
+DUPLICATE_SAME_ACCESS = 0x2
 
-def read_timeout_ms(idle_seconds: float) -> int:
-    """Read timeout for the next poll, given the seconds since the last traffic."""
-    return ACTIVE_READ_TIMEOUT_MS if idle_seconds < ACTIVE_WINDOW else READ_TIMEOUT_MS
+
+class OVERLAPPED(ctypes.Structure):
+    _fields_ = [
+        ("Internal", ctypes.c_size_t),
+        ("InternalHigh", ctypes.c_size_t),
+        ("Offset", wintypes.DWORD),
+        ("OffsetHigh", wintypes.DWORD),
+        ("hEvent", wintypes.HANDLE),
+    ]
+
+
+def _kernel32():
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    k.CreateEventW.restype = wintypes.HANDLE
+    k.ResetEvent.argtypes = [wintypes.HANDLE]
+    k.ResetEvent.restype = wintypes.BOOL
+    k.ReadFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(OVERLAPPED)]
+    k.ReadFile.restype = wintypes.BOOL
+    k.WriteFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(OVERLAPPED)]
+    k.WriteFile.restype = wintypes.BOOL
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    k.GetOverlappedResult.argtypes = [wintypes.HANDLE, ctypes.POINTER(OVERLAPPED), ctypes.POINTER(wintypes.DWORD), wintypes.BOOL]
+    k.GetOverlappedResult.restype = wintypes.BOOL
+    k.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    k.CancelIoEx.restype = wintypes.BOOL
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    k.CloseHandle.restype = wintypes.BOOL
+    k.GetCurrentProcess.restype = wintypes.HANDLE
+    k.DuplicateHandle.argtypes = [wintypes.HANDLE, wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.HANDLE),
+                                  wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.DuplicateHandle.restype = wintypes.BOOL
+    return k
+
+
+class OverlappedFile:
+    """ReadFile/WriteFile on a handle opened for overlapped I/O, one read kept pending.
+
+    A read that outlives its poll timeout is not abandoned: the request, its buffer
+    and its OVERLAPPED stay with this object, and the next read() waits on the same
+    request, so a message that arrives just after a timeout is still delivered.
+    Reads and writes use separate OVERLAPPED structures, events and buffers and may
+    run on different threads at the same time, which overlapped handles support; a
+    write therefore never waits for a read poll.
+    """
+
+    def __init__(self, handle: int, read_size: int, write_size: int, *, owns_handle: bool = False) -> None:
+        self._k = _kernel32()
+        self.handle = handle
+        self._owns_handle = owns_handle
+        self._read_buffer = ctypes.create_string_buffer(read_size)
+        self._write_buffer = ctypes.create_string_buffer(write_size)
+        self._read_ov = OVERLAPPED()
+        self._write_ov = OVERLAPPED()
+        self._read_ov.hEvent = self._k.CreateEventW(None, True, False, None)
+        self._write_ov.hEvent = self._k.CreateEventW(None, True, False, None)
+        if not self._read_ov.hEvent or not self._write_ov.hEvent:
+            error = ctypes.get_last_error()
+            self._close_events()
+            raise WTSError(error, "CreateEvent failed")
+        self._read_pending = False
+        self._write_pending = False
+        self._read_lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._closed = False
+
+    def read(self, timeout_ms: int) -> bytes | None:
+        """The next message, or None when none completed within timeout_ms."""
+        k = self._k
+        with self._read_lock:
+            if self._closed:
+                raise WTSError("RDP channel is closed")
+            if not self._read_pending:
+                k.ResetEvent(self._read_ov.hEvent)
+                if not k.ReadFile(self.handle, self._read_buffer, len(self._read_buffer), None,
+                                  ctypes.byref(self._read_ov)):
+                    error = ctypes.get_last_error()
+                    if error != ERROR_IO_PENDING:
+                        raise WTSError(error, "ReadFile on the RDP channel failed")
+                # Completed or queued: either way the event is set on completion.
+                self._read_pending = True
+            waited = k.WaitForSingleObject(self._read_ov.hEvent, timeout_ms)
+            if waited == WAIT_TIMEOUT:
+                return None  # still pending; the next call waits on the same request
+            if waited != WAIT_OBJECT_0:
+                raise WTSError(ctypes.get_last_error(), "waiting for the RDP channel failed")
+            received = wintypes.DWORD()
+            ok = k.GetOverlappedResult(self.handle, ctypes.byref(self._read_ov), ctypes.byref(received), False)
+            error = 0 if ok else ctypes.get_last_error()
+            self._read_pending = False
+            if not ok:
+                raise WTSError(error, "read from the RDP channel failed")
+            return self._read_buffer.raw[:received.value] if received.value else None
+
+    def write(self, data: bytes) -> None:
+        """Write one message and wait for it to complete."""
+        if len(data) > len(self._write_buffer):
+            raise WTSError(f"write of {len(data)} bytes exceeds the {len(self._write_buffer)}-byte buffer")
+        k = self._k
+        with self._write_lock:
+            if self._closed:
+                raise WTSError("RDP channel is closed")
+            self._write_buffer[:len(data)] = data
+            k.ResetEvent(self._write_ov.hEvent)
+            self._write_pending = True
+            if not k.WriteFile(self.handle, self._write_buffer, len(data), None, ctypes.byref(self._write_ov)):
+                error = ctypes.get_last_error()
+                if error != ERROR_IO_PENDING:
+                    self._write_pending = False
+                    raise WTSError(error, "WriteFile on the RDP channel failed")
+            written = wintypes.DWORD()
+            ok = k.GetOverlappedResult(self.handle, ctypes.byref(self._write_ov), ctypes.byref(written), True)
+            error = 0 if ok else ctypes.get_last_error()
+            self._write_pending = False
+            if not ok:
+                raise WTSError(error, "write to the RDP channel failed")
+            if written.value != len(data):
+                raise WTSError(f"short RDP channel write: {written.value}/{len(data)}")
+
+    def close(self) -> None:
+        """Cancel outstanding I/O, wait until the kernel has released the buffers, free the events."""
+        if self._closed:
+            return
+        self._closed = True
+        k = self._k
+        # A reader or writer may be inside its call; cancel until each has let go.
+        for lock in (self._read_lock, self._write_lock):
+            while not lock.acquire(timeout=0.1):
+                k.CancelIoEx(self.handle, None)
+        try:
+            if self._read_pending:
+                k.CancelIoEx(self.handle, ctypes.byref(self._read_ov))
+                done = wintypes.DWORD()
+                k.GetOverlappedResult(self.handle, ctypes.byref(self._read_ov), ctypes.byref(done), True)
+                self._read_pending = False
+            self._close_events()
+            if self._owns_handle:
+                k.CloseHandle(self.handle)
+        finally:
+            self._write_lock.release()
+            self._read_lock.release()
+
+    def _close_events(self) -> None:
+        for ov in (self._read_ov, self._write_ov):
+            if ov.hEvent:
+                self._k.CloseHandle(ov.hEvent)
+                ov.hEvent = None
 
 
 class WTSError(OSError):
@@ -133,13 +285,44 @@ class WTSChannelTransport(AsyncTransport):
         # Same reasoning for writes: reuse one buffer instead of handing the stack
         # a fresh allocation per chunk and freeing it the moment the call returns.
         self._write_buffer = ctypes.create_string_buffer(CHANNEL_CHUNK_LENGTH)
-        # WTSVirtualChannelRead and Write run on separate to_thread workers and the
-        # WTS API gives no thread-safety guarantee for one handle, so serialise them.
+        # Fallback path only: WTSVirtualChannelRead and Write run on separate
+        # to_thread workers and the WTS API gives no thread-safety guarantee for one
+        # handle, so serialise them.
         self._io_lock = threading.Lock()
         # time.monotonic() of the last read or write that moved data
         self._last_traffic = float("-inf")
         self._wts = ctypes.WinDLL("wtsapi32", use_last_error=True)
         self._configure_api()
+        # Normal path: overlapped ReadFile/WriteFile on the channel's file handle.
+        self._file: OverlappedFile | None = None
+        try:
+            self._file = OverlappedFile(self._duplicate_file_handle(), READ_BUFFER_SIZE, CHANNEL_CHUNK_LENGTH,
+                                        owns_handle=True)
+            LOG.info("RDP channel %s: overlapped file I/O", channel_name)
+        except Exception as exc:
+            LOG.warning("RDP channel %s: no overlapped file handle (%s); using WTSVirtualChannelRead/Write",
+                        channel_name, exc)
+
+    def _duplicate_file_handle(self) -> int:
+        """The channel's file handle (WTSVirtualFileHandle), duplicated so it is ours to close."""
+        pointer = ctypes.c_void_p()
+        size = wintypes.DWORD()
+        if not self._wts.WTSVirtualChannelQuery(self.handle, WTS_VIRTUAL_FILE_HANDLE, ctypes.byref(pointer),
+                                                ctypes.byref(size)):
+            raise WTSError(ctypes.get_last_error(), "WTSVirtualChannelQuery(WTSVirtualFileHandle) failed")
+        try:
+            if not pointer.value or size.value < ctypes.sizeof(wintypes.HANDLE):
+                raise WTSError(f"WTSVirtualChannelQuery returned {size.value} bytes")
+            source = ctypes.cast(pointer, ctypes.POINTER(wintypes.HANDLE)).contents.value
+            k = _kernel32()
+            duplicate = wintypes.HANDLE()
+            process = k.GetCurrentProcess()
+            if not k.DuplicateHandle(process, source, process, ctypes.byref(duplicate), 0, False,
+                                     DUPLICATE_SAME_ACCESS):
+                raise WTSError(ctypes.get_last_error(), "DuplicateHandle failed")
+            return duplicate.value
+        finally:
+            self._wts.WTSFreeMemory(pointer)
 
     def _configure_api(self) -> None:
         self._wts.WTSVirtualChannelRead.argtypes = [wintypes.HANDLE, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)]
@@ -148,6 +331,11 @@ class WTSChannelTransport(AsyncTransport):
         self._wts.WTSVirtualChannelWrite.restype = wintypes.BOOL
         self._wts.WTSVirtualChannelClose.argtypes = [wintypes.HANDLE]
         self._wts.WTSVirtualChannelClose.restype = wintypes.BOOL
+        self._wts.WTSVirtualChannelQuery.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p),
+                                                     ctypes.POINTER(wintypes.DWORD)]
+        self._wts.WTSVirtualChannelQuery.restype = wintypes.BOOL
+        self._wts.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+        self._wts.WTSFreeMemory.restype = None
 
     @classmethod
     def open(cls, channel_name: str, *, dynamic: bool) -> "WTSChannelTransport":
@@ -166,9 +354,18 @@ class WTSChannelTransport(AsyncTransport):
     def _blocking_read_once(self) -> bytes | None:
         if self._closed:
             return b""
+        file = getattr(self, "_file", None)
+        if file is not None:
+            try:
+                data = file.read(READ_TIMEOUT_MS)
+            except WTSError:
+                if self._closed:
+                    return b""
+                raise
+            return None if data is None else self._accept(data)
         buffer = self._read_buffer
         received = wintypes.ULONG()
-        timeout = read_timeout_ms(time.monotonic() - self._last_traffic)
+        timeout = READ_TIMEOUT_MS
         with self._io_lock:
             if self._closed:
                 return b""
@@ -181,25 +378,29 @@ class WTSChannelTransport(AsyncTransport):
                 self._last_traffic = time.monotonic()
                 if received.value > len(buffer):
                     raise WTSError("RDP channel returned more bytes than the read buffer")
-                data = buffer.raw[:received.value]
-                LOG.debug("channel read %d bytes: %s", len(data), data[:32].hex(" "))
-                message = self._reassembler.feed(data)
-                if message is None:
-                    LOG.debug("chunk incomplete; %d bytes pending reassembly",
-                              self._reassembler.pending)
-                return message
+                return self._accept(buffer.raw[:received.value])
             return None
         if error in BENIGN_READ_ERRORS:
             return None
         raise WTSError(error, f"read from RDP channel {self.channel_name} failed")
+
+    def _accept(self, data: bytes) -> bytes | None:
+        """Feed one channel chunk; the completed message, or None while more are pending."""
+        self._last_traffic = time.monotonic()
+        LOG.debug("channel read %d bytes: %s", len(data), data[:32].hex(" "))
+        message = self._reassembler.feed(data)
+        if message is None:
+            LOG.debug("chunk incomplete; %d bytes pending reassembly", self._reassembler.pending)
+        return message
 
     async def read(self) -> bytes:
         while not self._closed:
             message = await asyncio.to_thread(self._blocking_read_once)
             if message is not None:
                 return message
-            # Yield between polls so a waiting writer can acquire the handle lock.
-            await asyncio.sleep(0.001 if time.monotonic() - self._last_traffic < ACTIVE_WINDOW else 0.01)
+            if getattr(self, "_file", None) is None:
+                # Fallback path: yield between polls so a waiting writer can take the handle lock.
+                await asyncio.sleep(0.001 if time.monotonic() - self._last_traffic < ACTIVE_WINDOW else 0.01)
         return b""
 
     def _write_all(self, data: bytes) -> None:
@@ -224,6 +425,12 @@ class WTSChannelTransport(AsyncTransport):
             return
         # The RDP stack adds CHANNEL_PDU_HEADER itself; we only respect the chunk
         # limit. Our own frame decoder reassembles across the resulting messages.
+        file = getattr(self, "_file", None)
+        if file is not None:
+            for offset in range(0, len(data), CHANNEL_CHUNK_LENGTH):
+                file.write(data[offset:offset + CHANNEL_CHUNK_LENGTH])
+            self._last_traffic = time.monotonic()
+            return
         # Hold the handle lock for the whole frame: taking it per chunk let a read
         # poll slip in between chunks and stall the rest of the frame for its timeout.
         with self._io_lock:
@@ -244,6 +451,9 @@ class WTSChannelTransport(AsyncTransport):
         self._closed = True
 
         def close_handle() -> None:
+            file = getattr(self, "_file", None)
+            if file is not None:
+                file.close()  # cancels pending I/O and waits for the kernel to let go
             with self._io_lock:
                 self._wts.WTSVirtualChannelClose(self.handle)
 

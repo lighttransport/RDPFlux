@@ -1,13 +1,8 @@
-"""Poll-timeout policy of the WTS transport (pure function: runs on every platform)."""
-from rdpflux.windows_wts import ACTIVE_READ_TIMEOUT_MS, ACTIVE_WINDOW, READ_TIMEOUT_MS, read_timeout_ms
+"""Poll-timeout policy of the WTS transport (runs on every platform)."""
+from rdpflux.windows_wts import READ_TIMEOUT_MS
 
 
-def test_busy_channel_polls_quickly():
-    assert read_timeout_ms(0.0) == ACTIVE_READ_TIMEOUT_MS
-    assert read_timeout_ms(ACTIVE_WINDOW - 0.01) == ACTIVE_READ_TIMEOUT_MS
-    assert ACTIVE_READ_TIMEOUT_MS <= 20, "a pending write waits at most one poll"
-
-
-def test_idle_channel_keeps_the_long_poll():
-    assert read_timeout_ms(ACTIVE_WINDOW) == READ_TIMEOUT_MS
-    assert read_timeout_ms(float("inf")) == READ_TIMEOUT_MS
+def test_fallback_poll_is_never_short():
+    # A WTSVirtualChannelRead that times out can still complete inside the RDP stack and
+    # its message is lost; a 10 ms busy poll dropped messages under upload load.
+    assert READ_TIMEOUT_MS >= 100
