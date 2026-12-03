@@ -148,7 +148,8 @@ class _ChannelRuntime:
     async def _run(self) -> None:
         self.loop = asyncio.get_running_loop()
         self.task = asyncio.current_task()
-        peer = MuxPeer(self.transport, role="client", max_streams=self.config.max_streams)
+        peer = MuxPeer(self.transport, role="client", max_streams=self.config.max_streams,
+                       stream_window=self.config.stream_window)
         forwarder = ClientForwarder(peer, self.config)
         self.started.set()
         try:

@@ -203,16 +203,16 @@ class WTSChannelTransport(AsyncTransport):
         return b""
 
     def _write_all(self, data: bytes) -> None:
+        """Write one chunk. The caller holds _io_lock."""
         if len(data) > CHANNEL_CHUNK_LENGTH:
             raise WTSError(f"chunk of {len(data)} exceeds CHANNEL_CHUNK_LENGTH")
         buffer = self._write_buffer
         buffer[:len(data)] = data
         written = wintypes.ULONG()
-        with self._io_lock:
-            if self._closed:
-                raise WTSError("RDP channel is closed")
-            ok = self._wts.WTSVirtualChannelWrite(self.handle, buffer, len(data), ctypes.byref(written))
-            error = 0 if ok else ctypes.get_last_error()
+        if self._closed:
+            raise WTSError("RDP channel is closed")
+        ok = self._wts.WTSVirtualChannelWrite(self.handle, buffer, len(data), ctypes.byref(written))
+        error = 0 if ok else ctypes.get_last_error()
         if not ok:
             raise WTSError(error, f"write to RDP channel {self.channel_name} failed")
         if written.value != len(data):
@@ -224,8 +224,11 @@ class WTSChannelTransport(AsyncTransport):
             return
         # The RDP stack adds CHANNEL_PDU_HEADER itself; we only respect the chunk
         # limit. Our own frame decoder reassembles across the resulting messages.
-        for offset in range(0, len(data), CHANNEL_CHUNK_LENGTH):
-            self._write_all(data[offset:offset + CHANNEL_CHUNK_LENGTH])
+        # Hold the handle lock for the whole frame: taking it per chunk let a read
+        # poll slip in between chunks and stall the rest of the frame for its timeout.
+        with self._io_lock:
+            for offset in range(0, len(data), CHANNEL_CHUNK_LENGTH):
+                self._write_all(data[offset:offset + CHANNEL_CHUNK_LENGTH])
 
     async def write(self, data: bytes) -> None:
         if self._closed:

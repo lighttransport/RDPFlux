@@ -13,7 +13,25 @@ from .protocol import Frame, FrameDecoder, MessageType, ProtocolError, decode_co
 from .transport import AsyncTransport
 
 LOG = logging.getLogger(__name__)
+# Protocol-v1 stream window. HELLO still carries it as "window" (older peers
+# require exactly this value); each side advertises its real receive window as
+# "recv_window". A peer that does not send recv_window gets INITIAL_WINDOW in both
+# directions, so mixed versions keep working.
 INITIAL_WINDOW = 256 * 1024
+DEFAULT_STREAM_WINDOW = 1024 * 1024
+MIN_STREAM_WINDOW = 64 * 1024
+MAX_STREAM_WINDOW = 16 * 1024 * 1024
+# Upper bound for what all streams together may buffer on receive. The advertised
+# per-stream window shrinks so that window * max_streams stays within it.
+MAX_AGGREGATE_WINDOW = 256 * 1024 * 1024
+# Raw-queue room beyond the stream windows, for control frames and frame headers.
+RECEIVE_QUEUE_SLACK = 4 * 1024 * 1024
+
+
+def effective_stream_window(stream_window: int, max_streams: int) -> int:
+    """The receive window to advertise: stream_window, reduced so that every stream's
+    full window fits in MAX_AGGREGATE_WINDOW, but never below MIN_STREAM_WINDOW."""
+    return max(MIN_STREAM_WINDOW, min(stream_window, MAX_AGGREGATE_WINDOW // max_streams))
 CHUNK_SIZE = 16 * 1024
 MAX_BUFFERED_DATA = 32 * 1024 * 1024
 
@@ -38,9 +56,12 @@ class MuxStream:
         self.stream_id = stream_id
         self._read_buffer = bytearray()
         self._readable = asyncio.Event()
-        self._send_credit = INITIAL_WINDOW
+        # send window: what the peer can buffer; receive window: what we promised
+        self._send_window = peer.send_window
+        self._receive_window = peer.receive_window
+        self._send_credit = self._send_window
         self._outgoing_reserved = 0
-        self._receive_credit = INITIAL_WINDOW
+        self._receive_credit = self._receive_window
         self._credit_changed = asyncio.Condition()
         self._write_serial = asyncio.Lock()
         self._local_eof = False
@@ -137,7 +158,7 @@ class MuxStream:
             buffered = len(self._read_buffer)
             if buffered:
                 self._read_buffer.clear()
-                self._receive_credit = min(INITIAL_WINDOW, self._receive_credit + buffered)
+                self._receive_credit = min(self._receive_window, self._receive_credit + buffered)
                 self.peer._release_incoming(buffered)
             self.peer._remove_stream(self.stream_id)
             return
@@ -165,7 +186,7 @@ class MuxStream:
             self._readable.set()
 
     async def _add_credit(self, amount: int) -> None:
-        outstanding = INITIAL_WINDOW - self._send_credit
+        outstanding = self._send_window - self._send_credit
         if amount <= 0 or amount > outstanding or amount > self._outgoing_reserved:
             raise ProtocolError("invalid window update")
         async with self._credit_changed:
@@ -181,8 +202,8 @@ class MuxStream:
             # already delivered before HALF_CLOSE until the application reads it.
             self._closed = True
             self._close_reason = reason[:512]
-            if self._send_credit != INITIAL_WINDOW:
-                self._send_credit = INITIAL_WINDOW
+            if self._send_credit != self._send_window:
+                self._send_credit = self._send_window
             self._release_outgoing_reserved()
             if not self._read_buffer:
                 self.peer._remove_stream(self.stream_id)
@@ -204,10 +225,10 @@ class MuxStream:
         buffered = len(self._read_buffer)
         if buffered:
             self._read_buffer.clear()
-            self._receive_credit = min(INITIAL_WINDOW, self._receive_credit + buffered)
+            self._receive_credit = min(self._receive_window, self._receive_credit + buffered)
             self.peer._release_incoming(buffered)
-        if self._send_credit != INITIAL_WINDOW:
-            self._send_credit = INITIAL_WINDOW
+        if self._send_credit != self._send_window:
+            self._send_credit = self._send_window
         self._release_outgoing_reserved()
         self.peer._remove_stream(self.stream_id)
         self._readable.set()
@@ -232,7 +253,8 @@ class MuxStream:
 class MuxPeer:
     def __init__(self, transport: AsyncTransport, *, role: str, max_streams: int = 128,
                  keepalive_interval: float = 15.0, keepalive_timeout: float = 45.0,
-                 handshake_retransmit: float = 1.0) -> None:
+                 handshake_retransmit: float = 1.0,
+                 stream_window: int = DEFAULT_STREAM_WINDOW) -> None:
         if role not in {"client", "agent"}:
             raise ValueError("role must be client or agent")
         if max_streams < 1:
@@ -242,9 +264,18 @@ class MuxPeer:
                 or not math.isfinite(handshake_retransmit)
                 or handshake_retransmit < 0):
             raise ValueError("handshake_retransmit must be a finite non-negative number")
+        if (isinstance(stream_window, bool) or not isinstance(stream_window, int)
+                or not MIN_STREAM_WINDOW <= stream_window <= MAX_STREAM_WINDOW):
+            raise ValueError(f"stream_window must be an integer from {MIN_STREAM_WINDOW} to {MAX_STREAM_WINDOW}")
         self.transport = transport
         self.role = role
         self.max_streams = max_streams
+        # Per-stream windows. Until the peer's HELLO says otherwise, both are the
+        # protocol-v1 window; _accept_hello settles them before any stream opens.
+        self.stream_window = effective_stream_window(stream_window, max_streams)
+        self.receive_window = INITIAL_WINDOW
+        self.send_window = INITIAL_WINDOW
+        self._set_receive_window(INITIAL_WINDOW)
         self.keepalive_interval = keepalive_interval
         self.keepalive_timeout = keepalive_timeout
         self.handshake_retransmit = handshake_retransmit
@@ -259,7 +290,7 @@ class MuxPeer:
         self._heartbeat: asyncio.Task[None] | None = None
         self._handshake: asyncio.Task[None] | None = None
         self._hello_payload: bytes | None = None
-        self._peer_hello: tuple[str, int, str, int] | None = None
+        self._peer_hello: tuple[str, int, str, int, int | None] | None = None
         self._last_received = time.monotonic()
         self._pending_opens: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._pending_listens: dict[int, asyncio.Future[dict[str, Any]]] = {}
@@ -294,6 +325,7 @@ class MuxPeer:
         # byte-identical to the original and the peer can treat it idempotently.
         self._hello_payload = encode_control({
             "role": self.role, "version": 1, "nonce": secrets.token_hex(16), "window": INITIAL_WINDOW,
+            "recv_window": self.stream_window,
         })
         self._runner = asyncio.create_task(self._run(), name=f"mux-{self.role}")
         if self.keepalive_interval > 0:
@@ -483,10 +515,22 @@ class MuxPeer:
             nonce = hello.get("nonce")
             if not isinstance(nonce, str) or not nonce or len(nonce) > 128:
                 raise ProtocolError("invalid peer hello nonce")
-            identity = (role, hello["version"], nonce, window)
+            recv_window = hello.get("recv_window")
+            if recv_window is not None and (
+                    isinstance(recv_window, bool) or not isinstance(recv_window, int)
+                    or not MIN_STREAM_WINDOW <= recv_window <= MAX_STREAM_WINDOW):
+                raise ProtocolError("invalid peer receive window")
+            identity = (role, hello["version"], nonce, window, recv_window)
             if self._peer_hello is not None and identity != self._peer_hello:
                 raise ProtocolError("peer HELLO changed during handshake")
             self._peer_hello = identity
+            if recv_window is None:
+                # Older peer: it sends and expects exactly the protocol-v1 window.
+                self.send_window = INITIAL_WINDOW
+                self._set_receive_window(INITIAL_WINDOW)
+            else:
+                self.send_window = recv_window
+                self._set_receive_window(self.stream_window)
             self._hello_received = True
             # Re-ACK every HELLO, not just the first: a retransmitted HELLO means
             # the peer has not seen our HELLO_ACK (mstsc can drop a channel's
@@ -715,8 +759,21 @@ class MuxPeer:
         task.add_done_callback(done)
         return task
 
+    def _set_receive_window(self, window: int) -> None:
+        # The aggregate receive limit must hold every stream's full window, or a
+        # peer acting within its credit would trip "aggregate receive buffer".
+        self.receive_window = window
+        self.max_buffered_incoming = max(MAX_BUFFERED_DATA, window * self.max_streams)
+        # A transport that queues raw channel data (the mstsc callback adapter) should
+        # hold what the stream windows allow plus frame headers and control frames.
+        # It is a safety net for a stalled loop, not a guarantee: a peer sending many
+        # tiny DATA frames (16-byte header each) can exceed it during a long stall.
+        set_limit = getattr(self.transport, "set_receive_limit", None)
+        if set_limit is not None:
+            set_limit(self.max_buffered_incoming + RECEIVE_QUEUE_SLACK)
+
     def _reserve_incoming(self, amount: int) -> None:
-        if self._incoming_buffered + amount > MAX_BUFFERED_DATA:
+        if self._incoming_buffered + amount > self.max_buffered_incoming:
             raise ProtocolError("mux exceeded its aggregate receive buffer")
         self._incoming_buffered += amount
 

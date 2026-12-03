@@ -216,3 +216,33 @@ def test_poll_timeout_is_short_while_busy_and_long_when_idle():
     transport._last_traffic = time.monotonic() - w.ACTIVE_WINDOW - 0.1
     transport._blocking_read_once()
     assert timeouts[-1] == w.READ_TIMEOUT_MS, "quiet again: back to the long poll"
+
+
+def test_a_frame_is_written_under_one_lock_acquisition():
+    """A read poll must not be able to slip in between the chunks of one frame."""
+    transport, writes = _fake_transport()
+
+    class CountingLock:
+        def __init__(self):
+            self.acquired = 0
+            self.held = False
+
+        def __enter__(self):
+            assert not self.held, "lock is not re-entrant"
+            self.acquired += 1
+            self.held = True
+
+        def __exit__(self, *exc):
+            self.held = False
+
+    lock = CountingLock()
+    transport._io_lock = lock
+    real = transport._wts.WTSVirtualChannelWrite
+
+    def write(*args):
+        assert lock.held, "every chunk is written under the lock"
+        return real(*args)
+
+    transport._wts.WTSVirtualChannelWrite = write
+    transport._blocking_write(b"q" * (CHANNEL_CHUNK_LENGTH * 5 + 7))
+    assert len(writes) == 6 and lock.acquired == 1

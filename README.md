@@ -49,10 +49,25 @@ checked against that allowlist.
 Reverse forwarding is disabled on the agent by default. Non-loopback reverse
 listeners require a second explicit opt-in.
 
-Each stream has a 256 KiB flow-control window. The mux additionally caps
-aggregate buffered data at 32 MiB, and the mstsc callback adapter closes an
-overloaded channel instead of growing an unbounded queue. `max_streams` limits
-both mux streams and accepted forwarding work; its default is 128.
+Each stream has a flow-control window: how much data may be in flight before
+the receiver acknowledges it. Each side advertises its receive window in its
+handshake (`stream_window`, default 1 MiB), and the sender uses the window the
+other side advertised. A peer from before this setting sends no advertisement
+and gets the original 256 KiB window in both directions, so mixed versions keep
+working.
+
+On a high-latency link the window limits throughput: at most one window per
+round trip. With a 200 ms round trip, 256 KiB allows about 1.2 MiB/s and 1 MiB
+about 5 MiB/s. Raise `stream_window` on both sides for bulk transfers over slow
+links; lower it to bound memory.
+
+The advertised window is reduced when needed so that `stream_window` ×
+`max_streams` stays within 256 MiB (it never goes below 64 KiB): the defaults,
+1 MiB × 128 streams, are not reduced. The mux caps aggregate buffered data at
+32 MiB, or the advertised window × `max_streams` if that is larger, so every
+stream can fill its window. The mstsc callback adapter closes an overloaded channel instead of
+growing an unbounded queue. `max_streams` limits both mux streams and accepted
+forwarding work; its default is 128.
 
 ## Install from source
 
@@ -293,9 +308,10 @@ one-off foreground option is `--sync-ssh 127.0.0.1:2223=127.0.0.1:22`.
 change the tunnel protocol or grant the agent any additional network access.
 
 The optional client `limits` object accepts `max_streams` (`1..4096`),
-`connect_timeout` (a positive value up to 300 seconds), and `idle_timeout`
-(zero disables it). The same bounds apply to the agent's top-level
-`max_streams` and `connect_timeout`. Configuration values are type-checked;
+`stream_window` (bytes, `65536..16777216`, default 1 MiB), `connect_timeout`
+(a positive value up to 300 seconds), and `idle_timeout` (zero disables it).
+The same bounds apply to the agent's top-level `max_streams`, `stream_window`
+and `connect_timeout`. Configuration values are type-checked;
 strings such as `"false"` or `"15"` are not treated as booleans or numbers.
 
 SOCKS5 supports unauthenticated TCP `CONNECT` with IPv4, IPv6, and domain
