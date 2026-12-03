@@ -142,6 +142,8 @@ class ClientForwarder:
         self.static_rules: list[tuple[str, ForwardRule]] = []
         self.runtime: dict[str, tuple[ForwardRule, asyncio.AbstractServer]] = {}
         self._runtime_counter = 0
+        self._runtime_lock = asyncio.Lock()
+        self._closing = False
         self.peer.set_handlers(on_open=self._on_open)
 
     def _spawn(self, coroutine: Any) -> None:
@@ -252,16 +254,19 @@ class ClientForwarder:
             raise ValueError(str(exc)) from exc
         if not self._listen_allowed(listen_ep):
             raise PermissionError(f"listen host {listen_ep.host} is not loopback and not in control.forward_hosts")
-        if len(self.runtime) >= self.config.control_max_forwards:
-            raise PermissionError(f"too many runtime forwards (max {self.config.control_max_forwards})")
         rule = ForwardRule(listen_ep, target_ep, name)
-        server = await asyncio.start_server(
-            lambda r, w, item=rule: self._accept(self._handle_local(r, w, item), w),
-            listen_ep.host, listen_ep.port,
-        )
-        self._runtime_counter += 1
-        forward_id = f"f{self._runtime_counter}"
-        self.runtime[forward_id] = (rule, server)
+        async with self._runtime_lock:
+            if self._closing:
+                raise PermissionError("client is closing")
+            if len(self.runtime) >= self.config.control_max_forwards:
+                raise PermissionError(f"too many runtime forwards (max {self.config.control_max_forwards})")
+            server = await asyncio.start_server(
+                lambda r, w: self._accept(self._handle_local(r, w, rule), w),
+                listen_ep.host, listen_ep.port,
+            )
+            self._runtime_counter += 1
+            forward_id = f"f{self._runtime_counter}"
+            self.runtime[forward_id] = (rule, server)
         LOG.info("runtime forward %s: %s -> %s", forward_id, listen_ep, target_ep)
         return next(f for f in self.list_forwards() if f["id"] == forward_id)
 
@@ -390,7 +395,10 @@ class ClientForwarder:
         self._spawn(bridge_socket(reader, writer, stream, self.config.idle_timeout))
 
     async def _close_runtime(self) -> None:
-        for forward_id in list(self.runtime):
+        self._closing = True
+        async with self._runtime_lock:
+            forward_ids = list(self.runtime)
+        for forward_id in forward_ids:
             await self.remove_forward(forward_id)
 
     async def close(self) -> None:

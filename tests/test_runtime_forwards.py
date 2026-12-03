@@ -134,6 +134,22 @@ async def test_runtime_forward_limit_and_busy_port():
     assert client.runtime == {}
 
 
+@pytest.mark.asyncio
+async def test_concurrent_runtime_forward_requests_share_the_limit():
+    client, agent, port = await pair(control_forwards=True, control_max_forwards=1)
+    try:
+        body = json.dumps({"listen": "127.0.0.1:0", "target": "127.0.0.1:1"}).encode()
+        responses = await asyncio.gather(*(
+            raw_request(port, "POST", "/v1/forwards", body=body, token=TOKEN)
+            for _ in range(4)
+        ))
+        assert sorted(status for status, _, _ in responses) == [200, 403, 403, 403]
+        assert len(client.runtime) == 1
+    finally:
+        await client.close()
+        await agent.close()
+
+
 def test_config_parses_runtime_forward_options(tmp_path):
     path = tmp_path / "client.json"
     path.write_text(json.dumps({"control": {"listen": "127.0.0.1:18080", "token": TOKEN, "forwards": True,

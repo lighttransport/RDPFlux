@@ -185,8 +185,10 @@ listener open the target through the agent, and the agent's target policy
 applies to each connection. Listen port `0` picks a free port; the reply and
 `forward list` show the bound address.
 
-- Runtime forwards are off unless `control.forwards` is `true`, and every
-  call needs the control token.
+- Runtime forwards are off unless `control.forwards` is `true`. The control
+  API requires a bearer token by default. If `control.allow_no_token` is
+  `true` and no token is configured, runtime forward routes also accept
+  unauthenticated requests.
 - Listeners bind to loopback only. To expose one to a trusted LAN, list that
   address of this machine in `control.forward_hosts`, and allow the port in
   the firewall.
