@@ -127,7 +127,8 @@ def _run_mcp(args) -> int:
 
 async def _run_freerdp(config: ClientConfig) -> None:
     transport = FreeRDPStdioTransport()
-    peer = MuxPeer(transport, role="client", max_streams=config.max_streams)
+    peer = MuxPeer(transport, role="client", max_streams=config.max_streams,
+                   stream_window=config.stream_window)
     forwarder = ClientForwarder(peer, config)
     try:
         await forwarder.start()

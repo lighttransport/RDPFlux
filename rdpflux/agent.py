@@ -101,7 +101,8 @@ async def _run(args) -> None:
         try:
             transport = await asyncio.to_thread(open_agent_transport, args.transport)
             logging.info("attached to RDP channel %s", transport.channel_name)
-            peer = MuxPeer(transport, role="agent", max_streams=config.max_streams)
+            peer = MuxPeer(transport, role="agent", max_streams=config.max_streams,
+                           stream_window=config.stream_window)
             forwarder = AgentForwarder(peer, config, control)
             try:
                 await forwarder.start()

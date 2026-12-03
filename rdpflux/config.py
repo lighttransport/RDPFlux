@@ -105,6 +105,7 @@ class ClientConfig:
     control_max_forwards: int = 32
     control_session_idle_timeout: float = 1800.0
     max_streams: int = 128
+    stream_window: int = 1024 * 1024
     connect_timeout: float = 15.0
     idle_timeout: float = 0.0
 
@@ -148,6 +149,7 @@ class AgentConfig:
     file_denylist: list[str] = field(default_factory=list)
     file_roots: list[FileRootConfig] = field(default_factory=list)
     max_streams: int = 128
+    stream_window: int = 1024 * 1024
     connect_timeout: float = 15.0
 
 
@@ -274,6 +276,8 @@ def load_client_config(path: str | Path | None) -> ClientConfig:
         raise ConfigError("limits must be an object")
     cfg.max_streams = _integer(limits.get("max_streams", cfg.max_streams), "limits.max_streams",
                                minimum=1, maximum=4096)
+    cfg.stream_window = _integer(limits.get("stream_window", cfg.stream_window), "limits.stream_window",
+                                 minimum=64 * 1024, maximum=16 * 1024 * 1024)
     cfg.connect_timeout = _number(limits.get("connect_timeout", cfg.connect_timeout),
                                   "limits.connect_timeout", minimum=0, maximum=300)
     cfg.idle_timeout = _number(limits.get("idle_timeout", cfg.idle_timeout),
@@ -389,6 +393,8 @@ def load_agent_config(path: str | Path | None) -> AgentConfig:
                                               [value.strip() for value in root_deny]))
     cfg.max_streams = _integer(raw.get("max_streams", cfg.max_streams), "max_streams",
                                minimum=1, maximum=4096)
+    cfg.stream_window = _integer(raw.get("stream_window", cfg.stream_window), "stream_window",
+                                 minimum=64 * 1024, maximum=16 * 1024 * 1024)
     cfg.connect_timeout = _number(raw.get("connect_timeout", cfg.connect_timeout),
                                   "connect_timeout", minimum=0, maximum=300)
     return cfg
