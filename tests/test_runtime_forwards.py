@@ -55,8 +55,9 @@ async def test_add_use_list_and_remove_a_runtime_forward():
 
         status, _, payload = await raw_request(port, "DELETE", f"/v1/forwards/{created['id']}", token=TOKEN)
         assert status == 200
-        with pytest.raises(OSError):
-            await asyncio.wait_for(asyncio.open_connection("127.0.0.1", bound_port), 2)
+        # Windows can retry a refused loopback connection for more than two seconds.
+        with pytest.raises(ConnectionRefusedError):
+            await asyncio.wait_for(asyncio.open_connection("127.0.0.1", bound_port), 10)
         status, _, _ = await raw_request(port, "DELETE", f"/v1/forwards/{created['id']}", token=TOKEN)
         assert status == 404
     finally:
