@@ -21,6 +21,15 @@ INITIAL_WINDOW = 256 * 1024
 DEFAULT_STREAM_WINDOW = 1024 * 1024
 MIN_STREAM_WINDOW = 64 * 1024
 MAX_STREAM_WINDOW = 16 * 1024 * 1024
+# Upper bound for what all streams together may buffer on receive. The advertised
+# per-stream window shrinks so that window * max_streams stays within it.
+MAX_AGGREGATE_WINDOW = 256 * 1024 * 1024
+
+
+def effective_stream_window(stream_window: int, max_streams: int) -> int:
+    """The receive window to advertise: stream_window, reduced so that every stream's
+    full window fits in MAX_AGGREGATE_WINDOW, but never below MIN_STREAM_WINDOW."""
+    return max(MIN_STREAM_WINDOW, min(stream_window, MAX_AGGREGATE_WINDOW // max_streams))
 CHUNK_SIZE = 16 * 1024
 MAX_BUFFERED_DATA = 32 * 1024 * 1024
 
@@ -261,12 +270,10 @@ class MuxPeer:
         self.max_streams = max_streams
         # Per-stream windows. Until the peer's HELLO says otherwise, both are the
         # protocol-v1 window; _accept_hello settles them before any stream opens.
-        self.stream_window = stream_window
+        self.stream_window = effective_stream_window(stream_window, max_streams)
         self.receive_window = INITIAL_WINDOW
         self.send_window = INITIAL_WINDOW
-        # The aggregate receive limit must hold every stream's full window, or a
-        # peer acting within its credit would trip "aggregate receive buffer".
-        self.max_buffered_incoming = max(MAX_BUFFERED_DATA, stream_window * max_streams)
+        self._set_receive_window(INITIAL_WINDOW)
         self.keepalive_interval = keepalive_interval
         self.keepalive_timeout = keepalive_timeout
         self.handshake_retransmit = handshake_retransmit
@@ -517,9 +524,11 @@ class MuxPeer:
             self._peer_hello = identity
             if recv_window is None:
                 # Older peer: it sends and expects exactly the protocol-v1 window.
-                self.send_window = self.receive_window = INITIAL_WINDOW
+                self.send_window = INITIAL_WINDOW
+                self._set_receive_window(INITIAL_WINDOW)
             else:
-                self.send_window, self.receive_window = recv_window, self.stream_window
+                self.send_window = recv_window
+                self._set_receive_window(self.stream_window)
             self._hello_received = True
             # Re-ACK every HELLO, not just the first: a retransmitted HELLO means
             # the peer has not seen our HELLO_ACK (mstsc can drop a channel's
@@ -747,6 +756,12 @@ class MuxPeer:
 
         task.add_done_callback(done)
         return task
+
+    def _set_receive_window(self, window: int) -> None:
+        # The aggregate receive limit must hold every stream's full window, or a
+        # peer acting within its credit would trip "aggregate receive buffer".
+        self.receive_window = window
+        self.max_buffered_incoming = max(MAX_BUFFERED_DATA, window * self.max_streams)
 
     def _reserve_incoming(self, amount: int) -> None:
         if self._incoming_buffered + amount > self.max_buffered_incoming:

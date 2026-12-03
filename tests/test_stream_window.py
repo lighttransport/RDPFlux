@@ -5,8 +5,8 @@ import time
 import pytest
 
 from rdpflux.config import ConfigError, load_agent_config, load_client_config
-from rdpflux.mux import (DEFAULT_STREAM_WINDOW, INITIAL_WINDOW, MAX_BUFFERED_DATA, MAX_STREAM_WINDOW,
-                         MIN_STREAM_WINDOW, MuxPeer, MuxStream)
+from rdpflux.mux import (DEFAULT_STREAM_WINDOW, INITIAL_WINDOW, MAX_AGGREGATE_WINDOW, MAX_BUFFERED_DATA,
+                         MAX_STREAM_WINDOW, MIN_STREAM_WINDOW, MuxPeer, MuxStream, effective_stream_window)
 from rdpflux.protocol import Frame, MessageType, ProtocolError, decode_control, encode_control
 from rdpflux.transport import AsyncTransport, MemoryTransport
 
@@ -106,9 +106,9 @@ async def test_hello_keeps_the_v1_window_field_for_older_peers():
 
 
 async def test_new_peers_use_each_others_receive_window():
-    client, agent, accepted = await connect(client_window=4 << 20, agent_window=MIN_STREAM_WINDOW)
-    assert (client.send_window, client.receive_window) == (MIN_STREAM_WINDOW, 4 << 20)
-    assert (agent.send_window, agent.receive_window) == (4 << 20, MIN_STREAM_WINDOW)
+    client, agent, accepted = await connect(client_window=2 << 20, agent_window=MIN_STREAM_WINDOW)
+    assert (client.send_window, client.receive_window) == (MIN_STREAM_WINDOW, 2 << 20)
+    assert (agent.send_window, agent.receive_window) == (2 << 20, MIN_STREAM_WINDOW)
     stream, remote = await transfer(client, accepted, 3 << 20)
     assert stream._send_window == MIN_STREAM_WINDOW and remote._receive_window == MIN_STREAM_WINDOW
     await asyncio.gather(client.close(), agent.close())
@@ -141,10 +141,26 @@ def test_stream_window_argument_is_validated():
             MuxPeer(left, role="client", stream_window=bad)
 
 
-def test_aggregate_receive_limit_holds_every_full_window():
+def test_advertised_window_keeps_total_receive_memory_bounded():
+    assert effective_stream_window(DEFAULT_STREAM_WINDOW, 128) == DEFAULT_STREAM_WINDOW  # defaults: 128 MiB
+    assert effective_stream_window(MAX_STREAM_WINDOW, 128) == MAX_AGGREGATE_WINDOW // 128
+    assert effective_stream_window(MAX_STREAM_WINDOW, 4096) == MIN_STREAM_WINDOW
+    for streams in (1, 8, 128, 1000, 4096):
+        for window in (MIN_STREAM_WINDOW, DEFAULT_STREAM_WINDOW, MAX_STREAM_WINDOW):
+            assert effective_stream_window(window, streams) * streams <= max(MAX_AGGREGATE_WINDOW,
+                                                                             MIN_STREAM_WINDOW * streams)
     left, _ = MemoryTransport.pair()
-    assert MuxPeer(left, role="client", max_streams=8, stream_window=1 << 20).max_buffered_incoming == MAX_BUFFERED_DATA
-    assert MuxPeer(left, role="client", max_streams=128, stream_window=1 << 20).max_buffered_incoming == 128 << 20
+    peer = MuxPeer(left, role="client", max_streams=4096, stream_window=MAX_STREAM_WINDOW)
+    assert peer.stream_window == MIN_STREAM_WINDOW
+
+
+async def test_aggregate_receive_limit_holds_every_full_window():
+    client, agent, _ = await connect(client_window=1 << 20, agent_window=1 << 20)
+    assert client.max_buffered_incoming == max(MAX_BUFFERED_DATA, (1 << 20) * client.max_streams)
+    await asyncio.gather(client.close(), agent.close())
+    left, _ = MemoryTransport.pair()
+    fresh = MuxPeer(left, role="client", max_streams=8)
+    assert fresh.max_buffered_incoming == MAX_BUFFERED_DATA, "before the handshake: the v1 window"
 
 
 async def test_receive_window_is_enforced_at_the_negotiated_size():

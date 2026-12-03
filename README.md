@@ -61,9 +61,11 @@ round trip. With a 200 ms round trip, 256 KiB allows about 1.2 MiB/s and 1 MiB
 about 5 MiB/s. Raise `stream_window` on both sides for bulk transfers over slow
 links; lower it to bound memory.
 
-The mux additionally caps aggregate buffered data at 32 MiB, or
-`stream_window` × `max_streams` if that is larger, so every stream can fill its
-window. The mstsc callback adapter closes an overloaded channel instead of
+The advertised window is reduced when needed so that `stream_window` ×
+`max_streams` stays within 256 MiB (it never goes below 64 KiB): the defaults,
+1 MiB × 128 streams, are not reduced. The mux caps aggregate buffered data at
+32 MiB, or the advertised window × `max_streams` if that is larger, so every
+stream can fill its window. The mstsc callback adapter closes an overloaded channel instead of
 growing an unbounded queue. `max_streams` limits both mux streams and accepted
 forwarding work; its default is 128.
 
