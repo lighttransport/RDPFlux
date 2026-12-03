@@ -6,6 +6,7 @@ import logging
 import os
 import struct
 import threading
+import time
 from ctypes import wintypes
 
 from .transport import AsyncTransport
@@ -34,9 +35,20 @@ CHANNEL_FLAG_LAST = 0x00000002
 CHANNEL_PACKET_COMPRESSED = 0x00200000
 MAX_SVC_MESSAGE = 1024 * 1024
 READ_BUFFER_SIZE = 64 * 1024
-# Reads hold the channel lock for their whole timeout, so keep it short enough
-# that a concurrent write is not stalled noticeably.
+# Reads hold the channel lock for their whole timeout, and a write must wait for
+# it. While the channel is busy (traffic in the last ACTIVE_WINDOW seconds) poll
+# with a short timeout so replies are not held back: with only the idle timeout,
+# each write could wait up to 200 ms and a request/response over a fresh stream
+# (OPEN_RESULT, DATA, WINDOW_UPDATE, HALF_CLOSE, CLOSE) took about a second.
+# When idle, fall back to the long timeout to keep the poll loop cheap.
 READ_TIMEOUT_MS = 200
+ACTIVE_READ_TIMEOUT_MS = 10
+ACTIVE_WINDOW = 2.0
+
+
+def read_timeout_ms(idle_seconds: float) -> int:
+    """Read timeout for the next poll, given the seconds since the last traffic."""
+    return ACTIVE_READ_TIMEOUT_MS if idle_seconds < ACTIVE_WINDOW else READ_TIMEOUT_MS
 
 
 class WTSError(OSError):
@@ -124,6 +136,8 @@ class WTSChannelTransport(AsyncTransport):
         # WTSVirtualChannelRead and Write run on separate to_thread workers and the
         # WTS API gives no thread-safety guarantee for one handle, so serialise them.
         self._io_lock = threading.Lock()
+        # time.monotonic() of the last read or write that moved data
+        self._last_traffic = float("-inf")
         self._wts = ctypes.WinDLL("wtsapi32", use_last_error=True)
         self._configure_api()
 
@@ -154,15 +168,17 @@ class WTSChannelTransport(AsyncTransport):
             return b""
         buffer = self._read_buffer
         received = wintypes.ULONG()
+        timeout = read_timeout_ms(time.monotonic() - self._last_traffic)
         with self._io_lock:
             if self._closed:
                 return b""
             ok = self._wts.WTSVirtualChannelRead(
-                self.handle, READ_TIMEOUT_MS, buffer, len(buffer), ctypes.byref(received),
+                self.handle, timeout, buffer, len(buffer), ctypes.byref(received),
             )
             error = 0 if ok else ctypes.get_last_error()
         if ok:
             if received.value:
+                self._last_traffic = time.monotonic()
                 if received.value > len(buffer):
                     raise WTSError("RDP channel returned more bytes than the read buffer")
                 data = buffer.raw[:received.value]
@@ -183,7 +199,7 @@ class WTSChannelTransport(AsyncTransport):
             if message is not None:
                 return message
             # Yield between polls so a waiting writer can acquire the handle lock.
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0.001 if time.monotonic() - self._last_traffic < ACTIVE_WINDOW else 0.01)
         return b""
 
     def _write_all(self, data: bytes) -> None:
@@ -201,6 +217,7 @@ class WTSChannelTransport(AsyncTransport):
             raise WTSError(error, f"write to RDP channel {self.channel_name} failed")
         if written.value != len(data):
             raise WTSError(f"short RDP channel write: {written.value}/{len(data)}")
+        self._last_traffic = time.monotonic()
 
     def _blocking_write(self, data: bytes) -> None:
         if not data:
