@@ -9,6 +9,9 @@ the RDPFLUX_URL / RDPFLUX_TOKEN environment variables.
   rdpflux-ctl get work:/logs/run.log run.log
   rdpflux-ctl ls work:/logs
   rdpflux-ctl diag
+  rdpflux-ctl forward add 127.0.0.1:18000=127.0.0.1:8000   (needs control.forwards)
+  rdpflux-ctl forward list
+  rdpflux-ctl forward remove f1
 
 Transport limits (see README "Message size limits"): a control request or
 reply carries a JSON header of at most 64 KiB, so keep exec commands short and
@@ -125,6 +128,30 @@ async def _diag(client: HTTPControlClient, args: argparse.Namespace) -> int:
     return 0
 
 
+async def _forward(client: HTTPControlClient, args: argparse.Namespace) -> int:
+    if args.forward_action == "list":
+        result, _ = await _with_retries(lambda: client.request("list_forwards"), args.retries, args.retry_delay)
+        if args.json:
+            print(json.dumps(result, indent=1))
+            return 0
+        for f in result.get("forwards", []):
+            ident = f.get("id") or "(config)"
+            bound = ",".join(f.get("bound", [])) or f.get("listen")
+            print(f"{ident:>9} {f.get('kind', ''):<5} {bound} -> {f.get('target')} {f.get('name') or ''}".rstrip())
+        return 0
+    if args.forward_action == "add":
+        if "=" not in args.rule:
+            raise SystemExit("rdpflux-ctl forward add: rule must be LISTEN=TARGET")
+        listen, target = args.rule.split("=", 1)
+        result, _ = await client.request("add_forward", {"listen": listen, "target": target, "name": args.name})
+        bound = ",".join(result.get("bound", [])) or result.get("listen")
+        print(f"{result.get('id')} {bound} -> {result.get('target')}")
+        return 0
+    result, _ = await client.request("remove_forward", {"id": args.id})
+    print(f"removed {result.get('removed')}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="rdpflux-ctl", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -168,6 +195,18 @@ def build_parser() -> argparse.ArgumentParser:
     diag = sub.add_parser("diag", help="remote host diagnostics")
     diag.add_argument("--retries", type=int, default=3)
     diag.set_defaults(handler=_diag)
+
+    fwd = sub.add_parser("forward", help="manage TCP forwards at runtime (client config control.forwards)")
+    fsub = fwd.add_subparsers(dest="forward_action", required=True)
+    fl = fsub.add_parser("list", help="configured and runtime forwards")
+    fl.add_argument("--json", action="store_true")
+    fl.add_argument("--retries", type=int, default=3)
+    fa = fsub.add_parser("add", help="LISTEN=TARGET, e.g. 127.0.0.1:18000=127.0.0.1:8000 (port 0: any free port)")
+    fa.add_argument("rule")
+    fa.add_argument("--name", default="")
+    fr = fsub.add_parser("remove", help="close a runtime forward by id")
+    fr.add_argument("id")
+    fwd.set_defaults(handler=_forward, retries=0)
     return parser
 
 

@@ -34,6 +34,12 @@ class HTTPControlClient:
             return await self._json("GET", f"/v1/dir?path={quote(params.get('path', '.'))}")
         if op == "system_diagnostics":
             return await self._json("GET", "/v1/system/diagnostics")
+        if op == "list_forwards":
+            return await self._json("GET", "/v1/forwards")
+        if op == "add_forward":
+            return await self._json("POST", "/v1/forwards", json_body=params)
+        if op == "remove_forward":
+            return await self._json("DELETE", f"/v1/forwards/{quote(params['id'], safe='')}")
         raise ControlError(f"HTTP control client does not support op {op!r}")
 
     async def screenshot(self, *, width: int | None = None, image_format: str = "png",

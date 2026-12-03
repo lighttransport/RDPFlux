@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import logging
 import socket
 import struct
@@ -138,6 +139,11 @@ class ClientForwarder:
         self.tasks: set[asyncio.Task[Any]] = set()
         self.reverse_rules: dict[str, ForwardRule] = {}
         self.control_http: Any = None
+        self.static_rules: list[tuple[str, ForwardRule]] = []
+        self.runtime: dict[str, tuple[ForwardRule, asyncio.AbstractServer]] = {}
+        self._runtime_counter = 0
+        self._runtime_lock = asyncio.Lock()
+        self._closing = False
         self.peer.set_handlers(on_open=self._on_open)
 
     def _spawn(self, coroutine: Any) -> None:
@@ -166,6 +172,7 @@ class ClientForwarder:
                 rule.listen.host, rule.listen.port,
             )
             self.servers.append(server)
+            self.static_rules.append(("local", rule))
             LOG.info("local forward %s -> %s", rule.listen, rule.target)
         for rule in self.config.proxy_forwards:
             server = await asyncio.start_server(
@@ -173,6 +180,7 @@ class ClientForwarder:
                 rule.listen.host, rule.listen.port,
             )
             self.servers.append(server)
+            self.static_rules.append(("proxy", rule))
             LOG.info("direct proxy %s -> %s", rule.listen, rule.target)
         for endpoint in self.config.socks:
             server = await asyncio.start_server(
@@ -202,11 +210,75 @@ class ClientForwarder:
             clipboard_enabled=self.config.control_clipboard,
             max_sessions=self.config.control_max_sessions,
             session_idle_timeout=self.config.control_session_idle_timeout,
+            forwards=self if self.config.control_forwards else None,
         )
         self.control_http = server
         self.servers.append(await server.start(listen.host, listen.port))
         LOG.info("desktop control REST API on %s (token %s)", listen,
                  "required" if self.config.control_token else "DISABLED (allow_no_token)")
+
+    # --- runtime forwards (control API /v1/forwards)
+    def _listen_allowed(self, endpoint: Endpoint) -> bool:
+        host = endpoint.host.strip("[]").lower()
+        if host == "localhost":
+            return True
+        try:
+            if ipaddress.ip_address(host).is_loopback:
+                return True
+        except ValueError:
+            return False
+        return host in {h.strip("[]").lower() for h in self.config.control_forward_hosts}
+
+    def list_forwards(self) -> list[dict[str, Any]]:
+        """Configured and runtime forwards with their bound addresses."""
+        out: list[dict[str, Any]] = []
+        for kind, rule in self.static_rules:
+            out.append({"id": None, "kind": kind, "name": rule.name, "listen": str(rule.listen),
+                        "target": str(rule.target), "runtime": False})
+        for forward_id, (rule, server) in self.runtime.items():
+            bound = [s.getsockname() for s in server.sockets or []]
+            out.append({"id": forward_id, "kind": "local", "name": rule.name, "listen": str(rule.listen),
+                        "bound": [f"{b[0]}:{b[1]}" for b in bound], "target": str(rule.target),
+                        "runtime": True})
+        return out
+
+    async def add_forward(self, listen: str, target: str, name: str = "") -> dict[str, Any]:
+        """Open a local listener whose connections go to `target` through the agent (like a
+        local_forwards rule, but without restarting the client). The agent's target policy
+        still applies to every connection."""
+        from .config import ConfigError, parse_endpoint
+        try:
+            listen_ep = parse_endpoint(listen, default_host="127.0.0.1", allow_zero_port=True)
+            target_ep = parse_endpoint(target)
+        except (ConfigError, ValueError) as exc:
+            raise ValueError(str(exc)) from exc
+        if not self._listen_allowed(listen_ep):
+            raise PermissionError(f"listen host {listen_ep.host} is not loopback and not in control.forward_hosts")
+        rule = ForwardRule(listen_ep, target_ep, name)
+        async with self._runtime_lock:
+            if self._closing:
+                raise PermissionError("client is closing")
+            if len(self.runtime) >= self.config.control_max_forwards:
+                raise PermissionError(f"too many runtime forwards (max {self.config.control_max_forwards})")
+            server = await asyncio.start_server(
+                lambda r, w: self._accept(self._handle_local(r, w, rule), w),
+                listen_ep.host, listen_ep.port,
+            )
+            self._runtime_counter += 1
+            forward_id = f"f{self._runtime_counter}"
+            self.runtime[forward_id] = (rule, server)
+        LOG.info("runtime forward %s: %s -> %s", forward_id, listen_ep, target_ep)
+        return next(f for f in self.list_forwards() if f["id"] == forward_id)
+
+    async def remove_forward(self, forward_id: str) -> bool:
+        entry = self.runtime.pop(forward_id, None)
+        if entry is None:
+            return False
+        entry[1].close()
+        with contextlib.suppress(Exception):
+            await entry[1].wait_closed()
+        LOG.info("runtime forward %s removed", forward_id)
+        return True
 
     async def _handle_local(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, rule: ForwardRule) -> None:
         try:
@@ -322,7 +394,15 @@ class ClientForwarder:
             raise ConnectionError("forwarding task limit reached")
         self._spawn(bridge_socket(reader, writer, stream, self.config.idle_timeout))
 
+    async def _close_runtime(self) -> None:
+        self._closing = True
+        async with self._runtime_lock:
+            forward_ids = list(self.runtime)
+        for forward_id in forward_ids:
+            await self.remove_forward(forward_id)
+
     async def close(self) -> None:
+        await self._close_runtime()
         for server in self.servers:
             server.close()
         await asyncio.gather(*(server.wait_closed() for server in self.servers), return_exceptions=True)

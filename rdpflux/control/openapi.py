@@ -44,7 +44,8 @@ def _field_schema(field: str) -> dict[str, Any]:
 
 
 def build_spec(*, exec_enabled: bool, files_enabled: bool,
-               system_enabled: bool = False, clipboard_enabled: bool = False) -> dict[str, Any]:
+               system_enabled: bool = False, clipboard_enabled: bool = False,
+               forwards_enabled: bool = False) -> dict[str, Any]:
     paths: dict[str, Any] = {
         "/v1/screenshot": {
             "post": {
@@ -74,6 +75,32 @@ def build_spec(*, exec_enabled: bool, files_enabled: bool,
             }
         },
     }
+    if forwards_enabled:
+        paths["/v1/forwards"] = {
+            "get": {"operationId": "list_forwards", "summary": "List configured and runtime TCP forwards.",
+                    "responses": {"200": {"description": "Forwards.", "content": {"application/json": {}}}}},
+            "post": {
+                "operationId": "add_forward",
+                "summary": "Open a local listener forwarded to a target through the agent (no client restart).",
+                "requestBody": {"required": True, "content": {"application/json": {"schema": {
+                    "type": "object", "required": ["listen", "target"],
+                    "properties": {
+                        "listen": {"type": "string", "description": "host:port on this machine; loopback "
+                                   "unless the host is in control.forward_hosts; port 0 picks a free port"},
+                        "target": {"type": "string", "description": "host:port as seen from the agent; the "
+                                   "agent's target policy applies"},
+                        "name": {"type": "string"},
+                    },
+                }}}},
+                "responses": {"200": {"description": "The new forward, with its id and bound address.",
+                                       "content": {"application/json": {}}}},
+            },
+        }
+        paths["/v1/forwards/{id}"] = {"delete": {
+            "operationId": "remove_forward", "summary": "Close a runtime forward.",
+            "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}],
+            "responses": {"200": {"description": "Removed.", "content": {"application/json": {}}}},
+        }}
     if exec_enabled:
         paths["/v1/exec"] = {"post": {
             "operationId": "exec",
