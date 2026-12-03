@@ -16,7 +16,7 @@ LOG = logging.getLogger(__name__)
 MAX_REQUEST_BODY = 128 * 1024 * 1024
 MAX_HEADERS = 64 * 1024
 _STATUS = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
-           404: "Not Found", 405: "Method Not Allowed", 413: "Payload Too Large",
+           404: "Not Found", 405: "Method Not Allowed", 409: "Conflict", 413: "Payload Too Large",
            429: "Too Many Requests",
            500: "Internal Server Error", 502: "Bad Gateway"}
 
@@ -32,11 +32,16 @@ class ControlHTTPServer:
     def __init__(self, control: ControlClient, *, token: str,
                  exec_enabled: bool = False, files_enabled: bool = False,
                  system_enabled: bool = False, clipboard_enabled: bool = False,
-                 max_sessions: int = 8, session_idle_timeout: float = 1800.0) -> None:
+                 max_sessions: int = 8, session_idle_timeout: float = 1800.0,
+                 forwards: Any = None) -> None:
         self.control = control
+        # The client's forwarder when control.forwards is enabled: /v1/forwards manages
+        # local listeners at runtime. None keeps the routes disabled.
+        self.forwards = forwards
         self.token = token
         self._spec = build_spec(exec_enabled=exec_enabled, files_enabled=files_enabled,
-                                system_enabled=system_enabled, clipboard_enabled=clipboard_enabled)
+                                system_enabled=system_enabled, clipboard_enabled=clipboard_enabled,
+                                forwards_enabled=forwards is not None)
         self._server: asyncio.AbstractServer | None = None
         self._shells: dict[str, Any] = {}
         self._shell_touched: dict[str, float] = {}
@@ -123,6 +128,8 @@ class ControlHTTPServer:
             return await self._session_route(method, route, body)
         if route == "/v1/file":
             return await self._file(method, query, body)
+        if route == "/v1/forwards" or route.startswith("/v1/forwards/"):
+            return await self._forwards_route(method, route, body)
         raise _HTTPError(404, f"no route for {method} {route}")
 
     async def _reap_idle_sessions(self) -> None:
@@ -181,6 +188,33 @@ class ControlHTTPServer:
             self._shell_touched.pop(parts[3], None)
             return 200, "application/json", _dumps({"closed": True})
         raise _HTTPError(405, f"{method} not allowed on session")
+
+    async def _forwards_route(self, method: str, route: str, body: bytes) -> tuple[int, str, bytes]:
+        if self.forwards is None:
+            raise _HTTPError(403, "runtime forwards are disabled; set control.forwards in the client config")
+        if route == "/v1/forwards" and method == "GET":
+            return 200, "application/json", _dumps({"forwards": self.forwards.list_forwards()})
+        if route == "/v1/forwards" and method == "POST":
+            params = _json_body(body)
+            listen, target = params.get("listen"), params.get("target")
+            name = params.get("name", "")
+            if not isinstance(listen, str) or not isinstance(target, str) or not isinstance(name, str):
+                raise _HTTPError(400, "listen and target must be endpoint strings")
+            try:
+                created = await self.forwards.add_forward(listen, target, name)
+            except PermissionError as exc:
+                raise _HTTPError(403, str(exc)) from exc
+            except ValueError as exc:
+                raise _HTTPError(400, str(exc)) from exc
+            except OSError as exc:
+                raise _HTTPError(409, f"cannot listen on {listen}: {exc}") from exc
+            return 200, "application/json", _dumps(created)
+        parts = route.split("/")
+        if len(parts) == 4 and parts[3] and method == "DELETE":
+            if not await self.forwards.remove_forward(parts[3]):
+                raise _HTTPError(404, "no such runtime forward")
+            return 200, "application/json", _dumps({"removed": parts[3]})
+        raise _HTTPError(405, f"{method} not allowed on {route}")
 
     def _authorize(self, headers: dict[str, str]) -> None:
         if not self.token:

@@ -153,6 +153,46 @@ rdpflux-client run --transport mstsc \
   --socks 127.0.0.1:1080
 ```
 
+### Runtime forwards (no reconnect)
+
+Forwards in `client.json` are read when the client starts, which for mstsc is
+when the RDP connection opens. To add or remove a local forward while the
+session stays up, enable runtime forwards on the control API:
+
+```json
+{
+  "control": {
+    "listen": "127.0.0.1:18080",
+    "token": "a-long-random-string",
+    "forwards": true,
+    "forward_hosts": [],
+    "max_forwards": 32
+  }
+}
+```
+
+Then manage them with `rdpflux-ctl` (or `GET/POST /v1/forwards`,
+`DELETE /v1/forwards/{id}`):
+
+```text
+rdpflux-ctl forward add 127.0.0.1:18000=127.0.0.1:8000 --name web
+rdpflux-ctl forward list
+rdpflux-ctl forward remove f1
+```
+
+A runtime forward behaves like a `local_forwards` rule: connections to the
+listener open the target through the agent, and the agent's target policy
+applies to each connection. Listen port `0` picks a free port; the reply and
+`forward list` show the bound address.
+
+- Runtime forwards are off unless `control.forwards` is `true`, and every
+  call needs the control token.
+- Listeners bind to loopback only. To expose one to a trusted LAN, list that
+  address of this machine in `control.forward_hosts`, and allow the port in
+  the firewall.
+- Runtime forwards are not saved; they close with the client. Put permanent
+  rules in `local_forwards`.
+
 ### Direct private-network proxy
 
 If this Windows client can reach a Linux machine directly on the same private

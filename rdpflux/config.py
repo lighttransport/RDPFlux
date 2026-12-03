@@ -27,7 +27,7 @@ class Endpoint:
         return f"{host}:{self.port}"
 
 
-def parse_endpoint(value: str, *, default_host: str | None = None) -> Endpoint:
+def parse_endpoint(value: str, *, default_host: str | None = None, allow_zero_port: bool = False) -> Endpoint:
     if not isinstance(value, str):
         raise ConfigError("endpoint must be a string")
     value = value.strip()
@@ -54,7 +54,7 @@ def parse_endpoint(value: str, *, default_host: str | None = None) -> Endpoint:
         port = int(raw_port)
     except ValueError as exc:
         raise ConfigError(f"invalid port in endpoint: {value}") from exc
-    if not 1 <= port <= 65535:
+    if not (0 if allow_zero_port else 1) <= port <= 65535:
         raise ConfigError(f"port is outside 1..65535: {port}")
     return Endpoint(host, port)
 
@@ -97,6 +97,12 @@ class ClientConfig:
     control_system_ops: bool = False
     control_clipboard: bool = False
     control_max_sessions: int = 8
+    # Runtime forward management through the control API (/v1/forwards): off by
+    # default. Runtime listeners bind to loopback only, unless their host is
+    # listed in control_forward_hosts (e.g. a trusted LAN address of this machine).
+    control_forwards: bool = False
+    control_forward_hosts: list[str] = field(default_factory=list)
+    control_max_forwards: int = 32
     control_session_idle_timeout: float = 1800.0
     max_streams: int = 128
     connect_timeout: float = 15.0
@@ -240,6 +246,13 @@ def load_client_config(path: str | Path | None) -> ClientConfig:
         cfg.enable_file_transfer = _boolean(control, "file_transfer", cfg.enable_file_transfer)
         cfg.control_system_ops = _boolean(control, "system_ops", cfg.control_system_ops)
         cfg.control_clipboard = _boolean(control, "clipboard", cfg.control_clipboard)
+        cfg.control_forwards = _boolean(control, "forwards", cfg.control_forwards)
+        hosts = control.get("forward_hosts", [])
+        if not isinstance(hosts, list) or not all(isinstance(h, str) and h for h in hosts):
+            raise ConfigError("control.forward_hosts must be a list of host strings")
+        cfg.control_forward_hosts = list(hosts)
+        cfg.control_max_forwards = _integer(control.get("max_forwards", cfg.control_max_forwards),
+                                            "control.max_forwards", minimum=1, maximum=1024)
         cfg.control_max_sessions = _integer(control.get("max_sessions", cfg.control_max_sessions),
                                             "control.max_sessions", minimum=1, maximum=256)
         cfg.control_session_idle_timeout = _number(
